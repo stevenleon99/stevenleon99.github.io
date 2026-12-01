@@ -1,0 +1,73 @@
+---
+title: "Website Special Effects: Reverse Engineering"
+excerpt: "Role: Web Development<br/>Contribution: A growing collection of recreated website effects, with interactive demos, implementation notes, and reusable source code.<br/><img src='/images/webeffectshowcase.png' width=600px>"
+collection: portfolio
+# Add an entry here for each new demo saved in files/website-special-effects/.
+effects:
+  - id: elastic-image
+    title: "Elastic Image"
+    source: /files/website-special-effects/elastic-image-demo.html
+    technologies: [WebGL, JavaScript, GLSL]
+    description: "Grab the artwork, stretch it in any direction, and release it to watch it spring back. Adjust the stretch, affected area, and bounce, or upload your own image."
+    notes:
+      - "A 64-by-64 mesh gives the image enough vertices to deform smoothly. A vertex shader applies a local pull that fades with distance from the grab point."
+      - "A damped spring controls the return motion after release. Displacement is limited to help prevent the mesh from folding over itself."
+      - "Pointer events handle mouse and touch input. The standalone HTML file includes its shaders, controls, and generated sample artwork, with no external dependencies."
+---
+
+<p>
+  A growing collection of website special effects recreated through reverse engineering.
+  Each entry pairs a live demo with implementation notes and a downloadable source file.
+</p>
+
+<style>
+  .website-effect + .website-effect {
+    margin-top: 3rem;
+    padding-top: 1rem;
+    border-top: 1px solid #d2d5cc;
+  }
+
+  .website-effect__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin: 1rem 0;
+  }
+
+  .website-effect__preview {
+    display: block;
+    width: 100%;
+    height: 820px;
+    border: 1px solid #d2d5cc;
+    border-radius: 12px;
+  }
+</style>
+
+{% for effect in page.effects %}
+<section class="website-effect" aria-labelledby="{{ effect.id }}">
+  <h2 id="{{ effect.id }}">{{ effect.title }}</h2>
+  <div class="tag-group">
+    {% for technology in effect.technologies %}
+    <span class="tag tag--tech">{{ technology }}</span>
+    {% endfor %}
+  </div>
+  <p>{{ effect.description }}</p>
+  <div class="website-effect__actions">
+    <a class="btn btn--accent" href="{{ effect.source | relative_url }}" target="_blank" rel="noopener">Open demo</a>
+    <a class="btn btn--outline" href="{{ effect.source | relative_url }}" download>Download source</a>
+  </div>
+  <iframe
+    class="website-effect__preview"
+    src="{{ effect.source | relative_url }}"
+    title="{{ effect.title }} interactive demo"
+    loading="lazy"
+    width="800"
+    height="820"></iframe>
+  <h3>How it works</h3>
+  <ul>
+    {% for note in effect.notes %}
+    <li>{{ note }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endfor %}

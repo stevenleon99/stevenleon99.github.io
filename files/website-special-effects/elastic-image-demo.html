@@ -1,0 +1,124 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Elastic Image Lab</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f4f3ef;color:#202722;font:15px system-ui,sans-serif}main{max-width:960px;margin:36px auto;padding:0 20px}h1{font-size:clamp(28px,5vw,44px);letter-spacing:-.055em;margin:8px 0}p{line-height:1.5;color:#5d6660;margin:8px 0 20px}.stage{background:#e5e6de;border:1px solid #d2d5cc;border-radius:18px;overflow:hidden;position:relative}canvas{width:100%;height:clamp(300px,55vw,490px);display:block;touch-action:none}.hint{position:absolute;bottom:12px;left:0;right:0;text-align:center;font-size:12px;color:#5b655c;pointer-events:none}.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:18px 0}label.range{display:grid;gap:4px;flex:1;min-width:125px;font-size:13px}input[type=range]{accent-color:#234f43;width:100%}button,.upload{padding:10px 14px;border:1px solid #c7ccc2;border-radius:9px;background:white;color:#202722;font:inherit;cursor:pointer}.upload input{display:none}.status{font-size:13px;min-height:20px;color:#5d6660}.eyebrow{font-size:12px;text-transform:uppercase;letter-spacing:.13em;color:#56635b;font-weight:650}
+</style></head><body><main><div class="eyebrow">Interactive WebGL experiment</div><h1>Elastic image</h1><p>Grab any part of the artwork, pull it in any direction, and release to watch it spring back.</p><div class="stage"><canvas id="elastic" aria-label="Draggable elastic image"></canvas><div class="hint">Click and drag • Touch supported</div></div><div class="controls"><label class="range">Stretch <input id="strength" type="range" min="0.25" max="2" step="0.05" value="1"></label><label class="range">Affected area <input id="radius" type="range" min="0.15" max="0.85" step="0.01" value="0.46"></label><label class="range">Bounce <input id="bounce" type="range" min="0" max="1" step="0.05" value="0.65"></label><label class="upload">Upload image<input id="file" type="file" accept="image/*"></label><button id="reset">Reset</button><button id="sample">Sample image</button></div><div id="status" class="status" role="status"></div></main><script>
+/** Local rubber-like image deformation, using WebGL 1. No dependencies. */
+class ElasticImage {
+  constructor(canvas, options = {}) {
+    this.canvas = canvas;
+    this.options = { radius: 0.46, strength: 1, stiffness: 170, damping: 14, ...options };
+    this.gl = canvas.getContext('webgl', { alpha: true, antialias: true, premultipliedAlpha: false });
+    if (!this.gl) throw new Error('WebGL is unavailable.');
+    const gl = this.gl;
+    const compile = (type, source) => {
+      const s = gl.createShader(type); gl.shaderSource(s, source); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      return s;
+    };
+    const vs = compile(gl.VERTEX_SHADER, `
+      attribute vec2 aUV;
+      uniform vec2 uSize, uOrigin, uImageSize, uGrab, uPull;
+      uniform float uRadius;
+      varying vec2 vUV;
+      void main() {
+        vec2 p = uOrigin + aUV * uImageSize;
+        vec2 q = (p - uGrab) / uRadius;
+        float influence = exp(-dot(q,q)*1.5);
+        p += uPull * influence;
+        gl_Position = vec4(p.x/uSize.x*2.0-1.0, 1.0-p.y/uSize.y*2.0, 0., 1.);
+        vUV = aUV;
+      }`);
+    const fs = compile(gl.FRAGMENT_SHADER, `
+      precision mediump float;
+      uniform sampler2D uTexture;
+      varying vec2 vUV;
+      void main() { gl_FragColor = texture2D(uTexture,vUV); }`);
+    this.program = gl.createProgram(); gl.attachShader(this.program,vs); gl.attachShader(this.program,fs); gl.linkProgram(this.program);
+    gl.deleteShader(vs); gl.deleteShader(fs);
+    if (!gl.getProgramParameter(this.program,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(this.program));
+    gl.useProgram(this.program);
+    this.uniforms = Object.fromEntries(['uSize','uOrigin','uImageSize','uGrab','uPull','uRadius','uTexture'].map(n => [n,gl.getUniformLocation(this.program,n)]));
+    const n = 64, vertices = [], indices = [];
+    for (let j=0;j<=n;j++) for(let i=0;i<=n;i++) vertices.push(i/n,j/n);
+    for(let j=0;j<n;j++) for(let i=0;i<n;i++) {const a=j*(n+1)+i,b=a+n+1; indices.push(a,b,a+1,a+1,b,b+1);}
+    this.vertexBuffer=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,this.vertexBuffer); gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.STATIC_DRAW);
+    this.indexBuffer=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,this.indexBuffer); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(indices),gl.STATIC_DRAW);
+    const loc=gl.getAttribLocation(this.program,'aUV'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0); this.count=indices.length;
+    this.texture=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,this.texture);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.uniform1i(this.uniforms.uTexture,0);
+    this.pull=[0,0]; this.velocity=[0,0]; this.target=[0,0]; this.grab=[0,0]; this.imageAspect=1.5; this.ready=false; this.pointer=null; this.frame=0; this.last=0; this.imageRequest=0;
+    this.oldTouchAction=canvas.style.touchAction; this.oldCursor=canvas.style.cursor;
+    canvas.style.touchAction='none'; canvas.style.cursor='grab';
+    this.listeners={pointerdown:e=>this.down(e),pointermove:e=>this.move(e),pointerup:e=>this.up(e),pointercancel:e=>this.up(e),lostpointercapture:e=>this.up(e)};
+    for(const [event,fn] of Object.entries(this.listeners)) canvas.addEventListener(event,fn);
+    this.observer=new ResizeObserver(()=>{this.reset();this.draw();}); this.observer.observe(canvas);
+    this.draw();
+  }
+  async setImage(source) {
+    const request=++this.imageRequest;
+    let image=source;
+    if(typeof source==='string') {
+      image=new Image(); image.crossOrigin='anonymous'; image.src=source;
+      await image.decode();
+    } else if(typeof HTMLImageElement!=='undefined' && image instanceof HTMLImageElement) await image.decode();
+    if(this.destroyed || request!==this.imageRequest) return this;
+    const w=image.naturalWidth||image.videoWidth||image.width, h=image.naturalHeight||image.videoHeight||image.height;
+    if(!w||!h) throw new Error('Image must have nonzero dimensions.');
+    const gl=this.gl; gl.bindTexture(gl.TEXTURE_2D,this.texture);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
+    this.imageAspect=w/h; this.ready=true; this.reset(); return this;
+  }
+  layout() {
+    const rect=this.canvas.getBoundingClientRect(), w=Math.max(1,rect.width),h=Math.max(1,rect.height);
+    const iw=Math.min(w*.76,h*.76*this.imageAspect),ih=iw/this.imageAspect;
+    this.size=[w,h]; this.origin=[(w-iw)/2,(h-ih)/2]; this.imageSize=[iw,ih];
+    this.radius=Math.max(12,Math.min(iw,ih)*Math.max(.05,this.options.radius));
+    const dpr=Math.min(window.devicePixelRatio||1,2),bw=Math.max(1,Math.round(w*dpr)),bh=Math.max(1,Math.round(h*dpr));
+    if(this.canvas.width!==bw||this.canvas.height!==bh){this.canvas.width=bw;this.canvas.height=bh;}
+  }
+  point(e) { const r=this.canvas.getBoundingClientRect(); return [e.clientX-r.left,e.clientY-r.top]; }
+  down(e) {
+    if(!this.ready||this.pointer!==null||e.button!==0)return;
+    this.layout(); const p=this.point(e),[x,y]=this.origin,[w,h]=this.imageSize;
+    if(p[0]<x||p[0]>x+w||p[1]<y||p[1]>y+h)return;
+    this.pull=[0,0];this.velocity=[0,0];this.target=[0,0];this.grab=p;this.pointer=e.pointerId;
+    this.canvas.setPointerCapture(e.pointerId); this.canvas.style.cursor='grabbing'; this.wake(); e.preventDefault();
+  }
+  move(e) {
+    if(e.pointerId!==this.pointer)return;
+    const p=this.point(e),dx=(p[0]-this.grab[0])*this.options.strength,dy=(p[1]-this.grab[1])*this.options.strength;
+    // Limit displacement to prevent triangles folding over each other.
+    const len=Math.hypot(dx,dy),max=this.radius*.8,k=len?max*Math.tanh(len/max)/len:0;
+    this.target=[dx*k,dy*k]; this.wake();
+  }
+  up(e) { if(e.pointerId!==this.pointer)return;this.pointer=null;this.target=[0,0];this.canvas.style.cursor='grab';this.wake(); }
+  wake() { if(!this.frame&&!this.destroyed){this.last=performance.now();this.frame=requestAnimationFrame(t=>this.tick(t));} }
+  tick(t) {
+    this.frame=0; const dt=Math.min(.05,Math.max(0,(t-this.last)/1000));this.last=t;
+    const steps=Math.max(1,Math.ceil(dt/.008)),h=dt/steps;
+    for(let n=0;n<steps;n++)for(let i=0;i<2;i++){
+      const k=this.pointer===null?this.options.stiffness:550,d=this.pointer===null?this.options.damping:42;
+      this.velocity[i]+=(k*(this.target[i]-this.pull[i])-d*this.velocity[i])*h;this.pull[i]+=this.velocity[i]*h;
+    }
+    const active=Math.hypot(this.pull[0]-this.target[0],this.pull[1]-this.target[1])>.03||Math.hypot(...this.velocity)>.1;
+    if(!active){this.pull=[...this.target];this.velocity=[0,0];}
+    this.draw(); if(active)this.frame=requestAnimationFrame(n=>this.tick(n));
+  }
+  draw() {
+    if(this.destroyed)return; this.layout(); const gl=this.gl,u=this.uniforms;
+    gl.viewport(0,0,this.canvas.width,this.canvas.height);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
+    if(!this.ready)return;
+    gl.useProgram(this.program);gl.uniform2fv(u.uSize,this.size);gl.uniform2fv(u.uOrigin,this.origin);gl.uniform2fv(u.uImageSize,this.imageSize);gl.uniform2fv(u.uGrab,this.grab);gl.uniform2fv(u.uPull,this.pull);gl.uniform1f(u.uRadius,this.radius);gl.drawElements(gl.TRIANGLES,this.count,gl.UNSIGNED_SHORT,0);
+  }
+  reset() { if(this.frame)cancelAnimationFrame(this.frame);this.frame=0;const p=this.pointer;this.pointer=null;if(p!==null&&this.canvas.hasPointerCapture(p))this.canvas.releasePointerCapture(p);this.pull=[0,0];this.velocity=[0,0];this.target=[0,0];this.canvas.style.cursor='grab';this.draw();return this; }
+  setOptions(options) { Object.assign(this.options,options);this.wake();return this; }
+  destroy() { if(this.destroyed)return;this.reset();this.destroyed=true;this.observer.disconnect();for(const [event,fn] of Object.entries(this.listeners))this.canvas.removeEventListener(event,fn);this.canvas.style.touchAction=this.oldTouchAction;this.canvas.style.cursor=this.oldCursor;const gl=this.gl;gl.deleteTexture(this.texture);gl.deleteBuffer(this.vertexBuffer);gl.deleteBuffer(this.indexBuffer);gl.deleteProgram(this.program); }
+}
+// Browser global and CommonJS (bundler) support.
+if(typeof window!=='undefined')window.ElasticImage=ElasticImage;
+if(typeof module!=='undefined'&&module.exports)module.exports=ElasticImage;
+</script><script>
+function sampleImage(){const c=document.createElement('canvas');c.width=1000;c.height=680;const g=c.getContext('2d');const grad=g.createLinearGradient(0,0,1000,680);grad.addColorStop(0,'#ffce84');grad.addColorStop(.5,'#ee9265');grad.addColorStop(1,'#c84b63');g.fillStyle=grad;g.fillRect(0,0,1000,680);g.fillStyle='#224f48';g.beginPath();g.arc(500,335,248,0,Math.PI*2);g.fill();g.save();g.beginPath();g.arc(500,335,248,0,Math.PI*2);g.clip();for(let i=-7;i<11;i++){g.strokeStyle=i%2?'#f2d7ac':'#75c4a5';g.lineWidth=27;g.beginPath();g.moveTo(180, i*65);g.bezierCurveTo(380,i*65-200,600,i*65+200,820,i*65);g.stroke();}g.restore();g.strokeStyle='#fff5d6';g.lineWidth=2;for(let i=0;i<=1000;i+=50){g.beginPath();g.moveTo(i,0);g.lineTo(i,680);g.stroke();}for(let i=0;i<=680;i+=50){g.beginPath();g.moveTo(0,i);g.lineTo(1000,i);g.stroke();}g.fillStyle='#fff8e9';g.font='bold 105px system-ui';g.textAlign='center';g.fillText('PULL ME',500,365);g.textAlign='left';g.font='600 25px system-ui';g.fillText('ELASTIC / 01',28,45);return c;}
+(async()=>{const $=id=>document.getElementById(id);const status=$('status');try{const effect=new ElasticImage($('elastic'));window.effect=effect;await effect.setImage(sampleImage());$('strength').oninput=e=>effect.setOptions({strength:+e.target.value});$('radius').oninput=e=>effect.setOptions({radius:+e.target.value});$('bounce').oninput=e=>effect.setOptions({damping:32-27*+e.target.value});$('reset').onclick=()=>effect.reset();$('sample').onclick=()=>{effect.setImage(sampleImage());status.textContent='Sample restored.'};$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;const url=URL.createObjectURL(f);try{await effect.setImage(url);status.textContent=f.name+' — ready to stretch.';}catch(err){status.textContent=err.message;}finally{URL.revokeObjectURL(url);}};status.textContent='Ready — drag the image.';}catch(err){status.textContent=err.message;}})();
+</script></body></html>
